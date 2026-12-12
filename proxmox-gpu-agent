@@ -1,0 +1,1607 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 bshebl
+"""proxmox-gpu-agent - a declarative GPU assignment agent for Proxmox VE 9.
+
+Concept (built on native Proxmox 9 machinery):
+  * The GPUs identified by the configured vendor:device IDs (e.g. 10de:2d04,
+    10de:1287) form a pool. Each pool unit is a full PCI device (all
+    functions: VGA + HDMI/DP audio controller).
+  * The pool is published as a PCI resource mapping ("Datacenter" ->
+    "Resources"), with one map entry per GPU, per node. PVE resolves such a
+    mapping at VM start time and picks the first unit it can atomically
+    reserve - so a VM referencing the mapping always boots with a FREE GPU,
+    without any start interception. Reservations survive stale/crashed
+    processes and are re-checked against the live QEMU PID.
+  * VMs that need a GPU are marked with a tag: `gpu` (= 1 GPU), `gpu2`,
+    `gpu3`, ... (digit suffix = number of GPUs). An optional substring in
+    the VM description works too.
+  * While a VM is stopped, proxmox-gpu-agent keeps its `hostpciN: mapping=<pool>`
+    entries up to date (adds missing ones and converts old static
+    `host=0000:xx:00` entries that point into the pool). Running VMs are
+    left untouched; they are converted on the next stop.
+  * The pre-start hook and the agent-entered `mapping=<pool>` hostpci
+    entries are lifecycle-managed: injected/added while the GPU marking is
+    present, removed again automatically once it disappears (the hook right
+    away, the hardware entries on the VM's next stop). A user's own
+    hookscript and manual entries outside the agent's mapping are never
+    touched.
+
+Requirements: Python 3.11+, Proxmox VE 9 (PCI mappings + reservations),
+root. No third-party dependencies.
+
+Usage:  proxmox-gpu-agent {install|daemon|sync|status|setup-vfio|uninstall|version}
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.parse
+
+VERSION = "1.0.0"
+
+SELF_PATH = os.path.realpath(__file__)
+CONFIG_DIR = "/etc/proxmox-gpu-agent"
+CONFIG_PATH = os.path.join(CONFIG_DIR, "proxmox-gpu-agent.conf")
+SYSUNIT_PATH = "/etc/systemd/system/proxmox-gpu-agent.service"
+INSTALLED_BIN = "/usr/local/sbin/proxmox-gpu-agent"
+
+PVE_CONF_DIR = "/etc/pve/qemu-server"
+PVE_LOCK_DIR = "/var/lock/qemu-server"
+PVE_RUN_DIR = "/run/qemu-server"
+RESERVATIONS_FILE = os.path.join(PVE_RUN_DIR, "pci-id-reservations")
+
+PCI_DEV_DIR = "/sys/bus/pci/devices"
+RE_ADDR = re.compile(r"^([0-9a-fA-F]+):([0-9a-fA-F]{2}):([0-9a-fA-F]{2})(?:\.([0-9a-fA-F]))?$")
+RE_RESERVATION = re.compile(r"^([0-9a-fA-F:.\-]+)\s+(\d+)\s+(pid|time):(\d+)$")
+RE_VMID_FILE = re.compile(r"^(\d+)\.conf$")
+RE_KEYLINE = re.compile(r"^([a-z0-9_\-]+)\s*:\s*(.*)$")
+RE_TAG_DIGITS = re.compile(r"^(\S+?)(\d+)$")
+MAX_HOSTPCI = 16
+
+HOOK_SNIPPET_TEMPLATE = """\
+#!/bin/sh
+# proxmox-gpu-agent: enforce that tagged VMs cannot start without their GPU.
+# The proxmox-gpu-agent daemon performs assignment between starts (PVE cannot
+# re-read the guest config once a start is running); this hook fails very
+# early starts that race the ~2s assignment window. Retrying the start
+# then succeeds - the daemon assigns within seconds.
+exec /usr/local/sbin/proxmox-gpu-agent --config {config_path} check-start "$1" "$2"
+"""
+HOOK_SNIPPET_NAME = "proxmox-gpu-agent-hook.sh"
+DEFAULT_TAG = "gpu"
+DEFAULT_MAPPING = "gpu-pool"
+DEFAULT_HOOK_STORAGE = "local"
+
+DEFAULT_CONFIG = """\
+# proxmox-gpu-agent configuration
+# Vendor:device IDs of the GPUs to manage, comma separated (the IDs of the
+# VGA function, e.g. from `lspci -nn`). For every match, the whole PCI
+# device (VGA plus the audio/other functions on the same slot) is pooled.
+pci_ids = {pci_ids}
+# Tag that marks a VM as needing GPU(s). '{tag}' = one GPU, '{tag}2' = two, ...
+tag = {tag}
+# Name of the PCI resource mapping maintained in /etc/pve/mapping/pci.cfg
+mapping_id = {mapping_id}
+# Seconds between resyncs. The daemon also resyncs within ~2s whenever VM
+# configs or VM runtime state change, so this is a fallback interval.
+sync_interval = {interval}
+# Optional case-insensitive substring in a VM's description that also marks
+# it as needing a GPU (leave empty to disable).
+description_marker =
+# Storage that holds the proxmox-gpu-agent hook snippet (enforces that tagged VMs
+# cannot boot without their GPU: a start racing the ~2s assignment window
+# fails loudly instead). Must have 'snippets' content. Set to 'none' to
+# disable the pre-start enforcement hook.
+hookscript_storage = local
+"""
+
+SYSTEMD_UNIT = """\
+[Unit]
+Description=proxmox-gpu-agent - keep GPU pool assigned to tagged VMs
+After=network.target pvedaemon.service
+Before=pve-guests.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/proxmox-gpu-agent{config_arg} daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+log = logging.getLogger("proxmox-gpu-agent")
+
+
+# --------------------------------------------------------------------------- #
+# Configuration
+# --------------------------------------------------------------------------- #
+
+
+class Config:
+    def __init__(self, path: str):
+        self.path = path
+        self.pci_ids: set[str] = set()
+        self.tag = DEFAULT_TAG
+        self.mapping_id = DEFAULT_MAPPING
+        self.sync_interval = 30
+        self.description_marker = ""
+        self.hookscript_storage = DEFAULT_HOOK_STORAGE
+
+    @property
+    def mtime(self) -> float:
+        try:
+            return os.stat(self.path).st_mtime
+        except OSError:
+            return 0.0
+
+
+def load_config(path: str) -> Config:
+    cfg = Config(path)
+    if not os.path.exists(path):
+        raise SystemExit(f"config file not found: {path} (run `proxmox-gpu-agent install` first)")
+    with open(path, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                log.warning("ignoring malformed config line: %s", line)
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip().lower().replace("-", "_")
+            value = value.strip()
+            if key == "pci_ids":
+                for vid in value.split(","):
+                    vid = vid.split("#", 1)[0].strip().lower()
+                    if vid:
+                        if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", vid):
+                            raise SystemExit(f"bad vendor:device id in config: {vid}")
+                        cfg.pci_ids.add(vid)
+            elif key == "tag":
+                if value:
+                    cfg.tag = value
+            elif key == "mapping_id":
+                if value:
+                    cfg.mapping_id = value
+            elif key == "sync_interval":
+                try:
+                    cfg.sync_interval = max(5, int(value))
+                except ValueError:
+                    raise SystemExit(f"bad sync_interval: {value}")
+            elif key == "description_marker":
+                cfg.description_marker = value
+            elif key == "hookscript_storage":
+                cfg.hookscript_storage = value.strip() or "none"
+            else:
+                log.warning("ignoring unknown config key: %s", key)
+    if not cfg.pci_ids:
+        raise SystemExit("config error: `pci_ids` must list at least one vendor:device id")
+    return cfg
+
+
+# --------------------------------------------------------------------------- #
+# PCI pool discovery (sysfs)
+# --------------------------------------------------------------------------- #
+
+
+class PCIFunc:
+    __slots__ = ("addr", "vendor_device", "group", "driver", "subsystem")
+
+    def __init__(self, addr, vendor_device, group, driver, subsystem):
+        self.addr = addr
+        self.vendor_device = vendor_device
+        self.group = group
+        self.driver = driver
+        self.subsystem = subsystem
+
+    @property
+    def slot(self) -> str:
+        return self.addr.rsplit(".", 1)[0]
+
+
+class PoolUnit:
+    """One whole PCI device (all functions on a slot), e.g. VGA + audio."""
+
+    __slots__ = ("funcs",)
+
+    def __init__(self, funcs: list[PCIFunc]):
+        self.funcs = funcs
+
+    @property
+    def slot(self) -> str:
+        return self.funcs[0].slot
+
+    @property
+    def primary(self) -> PCIFunc:
+        return self.funcs[0]
+
+    @property
+    def ids(self) -> str:
+        return ",".join(f.vendor_device for f in self.funcs)
+
+
+def _read_file(path: str, max_len: int = 64) -> str:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read(max_len).strip()
+    except OSError:
+        return ""
+
+
+def _normalize_slot(addr: str) -> str | None:
+    addr = addr.strip().lower()
+    m = RE_ADDR.match(addr)
+    if not m:
+        return None
+    domain, bus, dev, _func = m.groups()
+    return f"{domain}:{bus}:{dev}"
+
+
+def scan_all_functions() -> list[PCIFunc]:
+    funcs: list[PCIFunc] = []
+    try:
+        addrs = os.listdir(PCI_DEV_DIR)
+    except OSError as exc:
+        raise SystemExit(f"cannot list {PCI_DEV_DIR}: {exc}")
+    for addr in addrs:
+        addr = addr.lower()
+        base = os.path.join(PCI_DEV_DIR, addr)
+        vendor = _read_file(os.path.join(base, "vendor")).lower().removeprefix("0x")
+        device = _read_file(os.path.join(base, "device")).lower().removeprefix("0x")
+        if not vendor or not device:
+            continue
+        sub_v = _read_file(os.path.join(base, "subsystem_vendor")).lower().removeprefix("0x")
+        sub_d = _read_file(os.path.join(base, "subsystem_device")).lower().removeprefix("0x")
+        subsystem = f"{sub_v}:{sub_d}" if sub_v and sub_d else ""
+        grp = -1
+        try:
+            link = os.readlink(os.path.join(base, "iommu_group"))
+            m = re.search(r"/(\d+)$", link)
+            grp = int(m.group(1)) if m else -1
+        except OSError:
+            pass
+        try:
+            driver = os.path.basename(os.readlink(os.path.join(base, "driver")))
+        except OSError:
+            driver = ""
+        funcs.append(PCIFunc(addr, f"{vendor}:{device}", grp, driver, subsystem))
+    funcs.sort(key=lambda f: f.addr)
+    return funcs
+
+
+def scan_pool_units(cfg: Config) -> list[PoolUnit]:
+    """Return pool units: full devices on slots where a function matches cfg.pci_ids."""
+    all_by_slot: dict[str, list[PCIFunc]] = {}
+    matched_slots: set[str] = set()
+    for fn in scan_all_functions():
+        all_by_slot.setdefault(fn.slot, []).append(fn)
+        if fn.vendor_device in cfg.pci_ids:
+            matched_slots.add(fn.slot)
+    units: list[PoolUnit] = []
+    for slot in sorted(matched_slots):
+        funcs = all_by_slot.get(slot, [])
+        primary = next((f for f in funcs if f.addr.endswith(".0")), funcs[0] if funcs else None)
+        if primary is None or primary.vendor_device not in cfg.pci_ids:
+            log.warning("pool unit %s: primary function not in configured ids - skipping", slot)
+            continue
+        if primary.group < 0:
+            log.warning("pool unit %s: no IOMMU group (passthrough impossible) - skipping", slot)
+            continue
+        if not primary.subsystem:
+            log.warning(
+                "pool unit %s: no subsystem id found - PVE mapping validation may reject it",
+                slot,
+            )
+        units.append(PoolUnit(funcs))
+    return units
+
+
+def nodename() -> str:
+    # PVE::INotify::nodename: POSIX uname nodename, domain part stripped
+    return os.uname().nodename.split(".", 1)[0]
+
+
+def vm_running(vmid: int) -> bool:
+    return os.path.exists(os.path.join(PVE_RUN_DIR, f"{vmid}.pid"))
+
+
+def read_reservations() -> dict[str, tuple[int, str, int]]:
+    """Parse PVE's PCI reservation file: {pci-id: (vmid, kind, value)}."""
+    res: dict[str, tuple[int, str, int]] = {}
+    try:
+        with open(RESERVATIONS_FILE, encoding="utf-8") as fh:
+            for raw in fh:
+                m = RE_RESERVATION.match(raw.strip())
+                if m:
+                    res[m.group(1).lower()] = (int(m.group(2)), m.group(3), int(m.group(4)))
+    except OSError:
+        pass
+    return res
+
+
+# --------------------------------------------------------------------------- #
+# PCI resource mapping (/etc/pve/mapping/pci.cfg) via pvesh
+# --------------------------------------------------------------------------- #
+
+
+def pvesh(*args: str, timeout: int = 90) -> str:
+    try:
+        proc = subprocess.run(["pvesh", *args], capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise SystemExit("pvesh not found - proxmox-gpu-agent must run on a Proxmox VE host")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"pvesh timeout: {' '.join(args)}")
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"pvesh {' '.join(args)} failed (rc={proc.returncode}): "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    return proc.stdout
+
+
+def pvesm(*args: str, timeout: int = 60) -> str:
+    try:
+        proc = subprocess.run(["pvesm", *args], capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise SystemExit("pvesm not found - proxmox-gpu-agent must run on a Proxmox VE host")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"pvesm timeout: {' '.join(args)}")
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"pvesm {' '.join(args)} failed (rc={proc.returncode}): "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    return proc.stdout
+
+
+def parse_map_entry(entry: str) -> dict[str, str]:
+    d: dict[str, str] = {}
+    for part in entry.split(","):
+        if "=" in part:
+            k, _, v = part.partition("=")
+            d[k.strip()] = v.strip()
+    return d
+
+
+def entry_node(raw: str) -> str:
+    """Extract only the node of a raw map string (robust even for odd values)."""
+    return parse_map_entry(raw).get("node", "")
+
+
+def get_mappings() -> tuple[dict[str, list[str]], str]:
+    """Return {mapping_id: [raw map strings]} and the cluster digest.
+
+    Raw strings are kept untouched so entries of other nodes (or hand-made
+    entries with values containing commas) are preserved byte-exactly.
+    """
+    out = pvesh("get", "/cluster/mapping/pci", "--output-format", "json")
+    digest = ""
+    result: dict[str, list[str]] = {}
+    for entry in json.loads(out or "[]"):
+        result[entry.get("id", "")] = list(entry.get("map", []))
+        digest = entry.get("digest", "") or digest
+    return result, digest
+
+
+def compose_map_string(unit: PoolUnit, node: str) -> str:
+    s = (
+        f"node={node},id={unit.primary.vendor_device},"
+        f"path={unit.slot},iommugroup={unit.primary.group}"
+    )
+    if unit.primary.subsystem:
+        s += f",subsystem-id={unit.primary.subsystem}"
+    return s
+
+
+_hook_cache: tuple[str, str, str] | None = None  # (cache key, volid, host path)
+_snippet_warned: set[str] = set()
+
+
+def _ensure_snippet(path: str, config_path: str) -> None:
+    """(Re)write the hook snippet at its resolved path if it differs."""
+    content = HOOK_SNIPPET_TEMPLATE.format(config_path=json.dumps(config_path))
+    try:
+        with open(path, encoding="utf-8") as fh:
+            if fh.read().strip() == content.strip():
+                return
+    except OSError:
+        pass
+    tmp = path + ".tmp"
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, path)
+
+
+def hookscript_volid(cfg: Config) -> str | None:
+    """Resolve (once) and keep a self-healing hook snippet; None = enforcement off."""
+    global _hook_cache
+    storage = (cfg.hookscript_storage or "").strip().lower()
+    if not storage or storage == "none":
+        return None
+    key = f"{storage}:{cfg.mapping_id}:{cfg.path}"
+    volid = f"{storage}:snippets/{HOOK_SNIPPET_NAME}"
+    if _hook_cache and _hook_cache[0] == key:
+        _k, _v, path = _hook_cache
+    else:
+        try:
+            path = pvesm("path", volid).strip()
+        except RuntimeError as exc:
+            if volid not in _snippet_warned:
+                log.warning(
+                    "snippet storage '%s' unusable (%s) - pre-start enforcement off",
+                    storage, exc,
+                )
+                _snippet_warned.add(volid)
+            return None
+        if not path:
+            return None
+    try:
+        _ensure_snippet(path, cfg.path)
+        _snippet_warned.discard(volid)
+        _hook_cache = (key, volid, path)
+        return volid
+    except OSError as exc:
+        if volid not in _snippet_warned:
+            log.warning(
+                "hook snippet %s unreachable (%s) - resuming when writable",
+                volid, exc,
+            )
+            _snippet_warned.add(volid)
+        return None
+
+
+def evaluate_start(
+    vmid: int, cfg: Config, units: list[PoolUnit] | None = None
+) -> tuple[bool, str]:
+    """Decide whether a VM start may proceed with its GPU guarantee.
+
+    Called from the pre-start hook. Fails only when the VM is tagged but has
+    fewer pool-bound GPU entries than its tag requests (e.g. a start racing
+    the ~2 s assignment window). Untagged, [PENDING]-locked, foreign-mapping
+    and custom-user-hook situations are left to their own handling.
+    """
+    path = os.path.join(PVE_CONF_DIR, f"{vmid}.conf")
+    try:
+        vm = parse_vm_config(path, vmid)
+    except OSError:
+        return True, ""  # config gone (or never started anyway)
+    need = vm_needs_gpu(vm, cfg)
+    if need == 0:
+        return True, ""
+    if vm.pending or vm.lock.strip():
+        return True, ""  # user-managed config flux / locked operation
+    if units is None:
+        units = scan_pool_units(cfg)
+    pool = {u.slot for u in units}
+    ours_bound = 0
+    foreign: list[str] = []
+    for _idx, (_li, value) in sorted(vm.hostpci.items()):
+        kind, _opts = split_hostpci_value(value)
+        if kind.startswith("mapping:"):
+            if kind[len("mapping:"):] == cfg.mapping_id:
+                ours_bound += 1
+            else:
+                foreign.append(kind[len("mapping:"):])
+        elif kind.startswith("host:"):
+            slots = hostpci_addr_slots(kind[len("host:"):])
+            if any(s in pool for s in slots):
+                ours_bound += 1  # pool-bound (mixed entries count as bound)
+    if foreign and ours_bound == 0:
+        return True, ""  # user-managed mapping, daemon skipped by design
+    if ours_bound >= need:
+        return True, ""
+    return False, (
+        f"proxmox-gpu-agent: VM {vmid} tagged '{cfg.tag}' needs {need} GPU(s) but has "
+        f"{ours_bound} bound pool entry(ies). The daemon assigns within ~2 seconds "
+        "- retry this start (or run: proxmox-gpu-agent sync)"
+    )
+
+
+def check_pve_version() -> None:
+    """PCI resource mappings require PVE >= 9."""
+    try:
+        out = pvesh("version").strip()
+    except (RuntimeError, SystemExit):
+        return  # best effort only
+    m = re.search(r"pve-manager/(\d+)\.(\d+)", out)
+    if m and (int(m.group(1)), int(m.group(2))) < (9, 0):
+        raise SystemExit(
+            f"Proxmox VE {m.group(1)}.{m.group(2)} detected; "
+            "PCI resource mappings (used by proxmox-gpu-agent) need PVE 9.0+"
+        )
+
+
+def sync_mapping(cfg: Config, units: list[PoolUnit]) -> str:
+    """Ensure the cluster PCI mapping for cfg.mapping_id matches this node's GPU units."""
+    node = nodename()
+    mine = [compose_map_string(u, node) for u in units]
+    mine_set = set(mine)
+
+    for _attempt in range(4):
+        current, digest = get_mappings()
+        entries = current.get(cfg.mapping_id)
+        if entries is None:
+            if not mine:
+                return "pool empty; no mapping created"
+            args = ["create", "/cluster/mapping/pci", "--id", cfg.mapping_id]
+            for m in mine:
+                args += ["--map", m]
+            pvesh(*args)
+            return f"created mapping '{cfg.mapping_id}' with {len(mine)} unit(s)"
+
+        mine_now = {r for r in entries if entry_node(r) == node}
+        others = [r for r in entries if entry_node(r) != node]
+        if not mine and not mine_now and not others:
+            # degenerate mapping with no map entries at all - remove it
+            pvesh("delete", f"/cluster/mapping/pci/{cfg.mapping_id}")
+            return f"deleted empty mapping '{cfg.mapping_id}'"
+        if mine_now == mine_set:
+            return "mapping unchanged"
+        desired = mine + others
+        if not desired:
+            pvesh("delete", f"/cluster/mapping/pci/{cfg.mapping_id}")
+            return f"deleted mapping '{cfg.mapping_id}' (pool empty)"
+        args = ["set", f"/cluster/mapping/pci/{cfg.mapping_id}"]
+        for m in desired:
+            args += ["--map", m]
+        if digest:
+            args += ["--digest", digest]
+        try:
+            pvesh(*args)
+            return f"updated mapping '{cfg.mapping_id}' ({len(mine)} unit(s) on {node})"
+        except RuntimeError as exc:
+            if "digest" in str(exc).lower() or "modified" in str(exc).lower():
+                time.sleep(1)
+                continue
+            raise
+    raise RuntimeError(f"mapping update kept failing after retries: {cfg.mapping_id}")
+
+
+# --------------------------------------------------------------------------- #
+# VM config handling
+# --------------------------------------------------------------------------- #
+
+
+class VMInfo:
+    __slots__ = (
+        "vmid", "lines", "tags", "description", "template", "lock",
+        "machine", "bios", "hostpci", "pending", "hookscript", "main_end",
+    )
+
+    def __init__(self, vmid: int):
+        self.vmid = vmid
+        self.lines: list[str] = []
+        self.tags = ""
+        self.description = ""
+        self.template = ""
+        self.lock = ""
+        self.machine = ""
+        self.bios = ""
+        self.pending = False
+        self.hookscript = ""
+        self.hostpci: dict[int, tuple[int, str]] = {}  # idx -> (line_idx, value)
+        self.main_end = 0
+
+    def is_template(self) -> bool:
+        return self.template.strip().lower() in ("1", "true", "yes")
+
+
+def parse_vm_config(path: str, vmid: int) -> VMInfo:
+    vm = VMInfo(vmid)
+    with open(path, encoding="utf-8") as fh:
+        vm.lines = fh.read().splitlines(keepends=True)
+    # PVE 9 stores the VM description as URI-escaped '#' comment lines at
+    # the top of the file; legacy single-line `description:` values and
+    # (very old) raw '<...>' lines are tolerated the same way PVE reads them.
+    # Keys are only parsed in the main section: [PENDING] and [snapshot]
+    # sections carry their own hostpci/tags/... values that must not be
+    # mistaken for the running guest's hardware.
+    in_main = True
+    vm.main_end = len(vm.lines)
+    for i, raw in enumerate(vm.lines):
+        s = raw.strip()
+        m_sec = re.match(r"^\[([^\]]*)\]\s*$", s)
+        if m_sec:
+            if in_main:
+                vm.main_end = i
+            if m_sec.group(1).strip().upper() == "PENDING":
+                vm.pending = True
+            in_main = False
+            continue
+        if s.startswith("#"):
+            if in_main:
+                vm.description += urllib.parse.unquote(s[1:]) + "\n"
+            continue
+        if not in_main:
+            continue
+        m = RE_KEYLINE.match(s)
+        if not m:
+            continue
+        key, value = m.group(1), m.group(2).strip()
+        if key == "description":
+            vm.description += urllib.parse.unquote(value)
+        elif key == "tags":
+            vm.tags = value
+        elif key == "template":
+            vm.template = value
+        elif key == "lock":
+            vm.lock = value
+        elif key == "machine":
+            vm.machine = value
+        elif key == "bios":
+            vm.bios = value
+        elif key == "hookscript":
+            vm.hookscript = value
+        else:
+            m2 = re.fullmatch(r"hostpci(\d+)", key)
+            if m2:
+                vm.hostpci[int(m2.group(1))] = (i, value)
+    return vm
+
+
+def vm_tag_count(vm: VMInfo, prefix: str) -> int:
+    count = 0
+    for tag in re.split(r"[,;\s]+", vm.tags.strip()):
+        if not tag:
+            continue
+        m = RE_TAG_DIGITS.match(tag)
+        if m and m.group(1) == prefix:
+            count = max(count, int(m.group(2)))
+        elif tag == prefix:
+            count = max(count, 1)
+    return count
+
+
+def vm_needs_gpu(vm: VMInfo, cfg: Config) -> int:
+    n = vm_tag_count(vm, cfg.tag)
+    if n == 0 and cfg.description_marker:
+        if cfg.description_marker.lower() in vm.description.lower():
+            n = 1
+    return n
+
+
+def split_hostpci_value(value: str) -> tuple[str, list[str]]:
+    """Classify a hostpci property string.
+
+    Returns (kind, options); kind is 'mapping:<id>', 'host:<addrs>' or
+    'unknown'. `host` is the default key, so a bare address counts as host.
+    The primary key may appear anywhere in the string; options preserve
+    their original order. Strings with several primary keys are invalid for
+    PVE and classified unknown (left untouched).
+    """
+    parts = [p.strip() for p in value.split(",") if p.strip()]
+    head_pos = None  # (index, prefix to strip)
+    for i, p in enumerate(parts):
+        if p.startswith("mapping="):
+            if head_pos is not None:
+                return "unknown", parts  # several primaries
+            head_pos = (i, "mapping:")
+        elif p.startswith("host="):
+            if head_pos is not None:
+                return "unknown", parts
+            head_pos = (i, "host:")
+        elif "=" not in p:
+            if head_pos is not None:
+                return "unknown", parts
+            head_pos = (i, "")  # bare address = default `host` key
+    if head_pos is None:
+        return "unknown", parts
+    i, prefix = head_pos
+    primary = parts[i][len(prefix):]
+    options = [p for j, p in enumerate(parts) if j != i]
+    return f"host:{primary}" if prefix != "mapping:" else f"mapping:{primary}", options
+
+
+def hostpci_addr_slots(addr_field: str) -> list[str]:
+    slots: list[str] = []
+    for a in addr_field.split(";"):
+        a = a.strip()
+        if not a:
+            continue
+        if a.count(":") == 1:  # bus:dev without domain
+            a = "0000:" + a
+        slot = _normalize_slot(a)
+        if slot:
+            slots.append(slot)
+    return slots
+
+
+def make_lock_path(vmid: int) -> str:
+    return os.path.join(PVE_LOCK_DIR, f"lock-{vmid}.conf")
+
+
+def acquire_lock(path: str, timeout: float = 10.0):
+    """Acquire PVE's config flock (same lock file `qm start` uses). None on timeout."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o640)
+    except OSError:
+        return None
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.1)
+
+
+def release_lock(fd) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def write_vm_config(path: str, lines: list[str]) -> None:
+    with open(path, "r+", encoding="utf-8") as fh:
+        fh.seek(0)
+        fh.writelines(lines)
+        fh.truncate()
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _drop_line_indices(lines: list[str], drop: set[int]) -> tuple[list[str], int]:
+    """Filter lines at the given indices, keeping the file-end newline robust."""
+    if not drop:
+        return lines, 0
+    kept = [ln for i, ln in enumerate(lines) if i not in drop]
+    if kept and not kept[-1].endswith("\n"):
+        kept[-1] += "\n"
+    return kept, len(drop)
+
+
+def own_hookscript_line_indices(
+    lines: list[str], limit: int | None = None
+) -> list[int]:
+    """Indices of lines pointing at our own hook snippet; a user's own
+    hookscript is never matched. `limit` restricts the scan to the first
+    `limit` lines (used to stay inside a VM config's main section; snapshot
+    sections keep their historical copy - a snapshot restore just re-adds
+    the entry, which is then cleaned up again)."""
+
+    suffix = ":snippets/" + HOOK_SNIPPET_NAME
+    drop: list[int] = []
+    for i, raw in enumerate(lines):
+        if limit is not None and i >= limit:
+            break
+        s = raw.strip()
+        if not s.startswith("hookscript:"):
+            continue
+        if s.split(":", 1)[1].strip().endswith(suffix):
+            drop.append(i)
+    return drop
+
+
+def drop_own_hookscript_lines(
+    lines: list[str], limit: int | None = None
+) -> tuple[list[str], int]:
+    """Remove proxmox-gpu-agent hookscript entries from a raw config line list."""
+    return _drop_line_indices(lines, set(own_hookscript_line_indices(lines, limit)))
+
+
+def own_mapping_hostpci_indices(
+    lines: list[str], mapping_id: str, limit: int | None = None
+) -> list[int]:
+    """Indices of hostpci lines whose primary key references our mapping.
+
+    Only pure `mapping=<mapping_id>` entries qualify (with any options).
+    Static `host=` addresses (even pool-bound ones), foreign mappings,
+    mixed and unparseable entries are never touched - the agent only
+    releases hardware entries it created itself.
+    """
+    want = f"mapping:{mapping_id}"
+    drop: list[int] = []
+    for i, raw in enumerate(lines):
+        if limit is not None and i >= limit:
+            break
+        s = raw.strip()
+        if not re.fullmatch(r"hostpci\d+:.*", s):
+            continue
+        value = s.split(":", 1)[1].strip()
+        kind, _opts = split_hostpci_value(value)
+        if kind == want:
+            drop.append(i)
+    return drop
+
+
+def remove_snapshot_duplicates(vm: VMInfo, mapping_id: str) -> int:
+    """Drop our duplicate hostpci lines from after the main section.
+
+    Older versions inserted new `hostpciN: mapping=<id>` entries at EOF, which
+    landed inside a trailing snapshot section whenever the VM had snapshots
+    but no main-section hostpci.  PVE never writes duplicate keys, so identical
+    copies beyond the first are garbage from that bug.  Keeps the first
+    occurrence of each (identical) line.  Returns the number removed.
+    """
+    prefix = f"mapping={mapping_id}"
+    drop: set[int] = set()
+    seen: set[str] = set()
+    for i in range(vm.main_end, len(vm.lines)):
+        s = vm.lines[i].strip()
+        if not re.fullmatch(r"hostpci\d+:.*", s):
+            continue
+        k = s.find(prefix)
+        if k == -1:
+            continue
+        tail = s[k + len(prefix):]
+        if tail and not tail.startswith(","):
+            continue
+        if s in seen:
+            drop.add(i)
+        else:
+            seen.add(s)
+    if not drop:
+        return 0
+    vm.lines = [ln for i, ln in enumerate(vm.lines) if i not in drop]
+    return len(drop)
+
+
+def patch_vm_config(
+    path: str, vmid: int, cfg: Config, pool: dict[str, PoolUnit],
+    hs_volid: str | None = None,
+) -> tuple[list[str], bool]:
+    """Bring one VM's hostpci entries in line with the pool. Returns (notes, changed)."""
+    notes: list[str] = []
+    want = cfg.mapping_id
+
+    fd = acquire_lock(make_lock_path(vmid))
+    if fd is None:
+        return [f"VM {vmid}: config busy (lock held), skipping"], False
+    try:
+        vm = parse_vm_config(path, vmid)
+        if vm.is_template():
+            return notes, False
+        if vm.lock.strip():
+            return [f"VM {vmid}: has lock '{vm.lock.strip()}', skipping"], False
+        if vm.pending:
+            return [f"VM {vmid}: has [PENDING] changes, skipping until they apply"], False
+        need = vm_needs_gpu(vm, cfg)
+        if need == 0:
+            # untagged: our pre-start hook and our mapping= hostpci entries
+            # are not wanted anymore. The hook is safe to remove at once (it
+            # only executes at start time). Releasing the GPU is a hardware
+            # edit, so the entries wait for a clean stop like every other
+            # hardware change - while the VM runs, its config keeps
+            # describing the attached GPU. Manual entries (static hosts,
+            # foreign mappings, user hookscripts) are never touched.
+
+            hook_note = f"VM {vmid}: hookscript removed (no longer marked for GPU)"
+            hook_idx = own_hookscript_line_indices(vm.lines, vm.main_end)
+            hp_idx = own_mapping_hostpci_indices(vm.lines, want, vm.main_end)
+            defer_note = (
+                f"VM {vmid}: running - "
+                f"{len(hp_idx)} mapping release(s) scheduled for next stop"
+            )
+
+            if vm_running(vmid):
+                # hook goes now; the GPU entries wait for a clean stop
+                if hook_idx:
+                    vm.lines, _ = _drop_line_indices(vm.lines, set(hook_idx))
+                    write_vm_config(path, vm.lines)
+                    notes.append(hook_note)
+                if hp_idx:
+                    notes.append(defer_note)
+                return notes, bool(hook_idx)
+
+            drop = set(hook_idx) | set(hp_idx)
+            if not drop:
+                return notes, False
+            for idx in hp_idx:
+                m = re.match(r"hostpci(\d+)", vm.lines[idx].strip())
+                hp_num = int(m.group(1)) if m else -1
+                notes.append(f"VM {vmid}: hostpci{hp_num} (mapping={want}) removed")
+            if hook_idx:
+                notes.append(hook_note)
+            vm.lines, _ = _drop_line_indices(vm.lines, drop)
+            write_vm_config(path, vm.lines)
+            return notes, True
+
+        # self-heal: previous builds could insert new entries at EOF, which
+        # landed inside a trailing snapshot section when the VM had none of
+        # our entries in its main section; identical copies are inert garbage
+        dup_removed = remove_snapshot_duplicates(vm, want)
+        if dup_removed:
+            notes.append(
+                f"VM {vmid}: removed {dup_removed} duplicate hostpci entries"
+                " from snapshot sections"
+            )
+
+        # classify first (read-only): what would change, what must not
+        q35 = "q35" in vm.machine.lower()
+        have = 0
+        foreign: list[str] = []
+        mixed_notes: list[str] = []
+        convert_targets: list[tuple[int, int, str, list[str]]] = []
+        for idx in sorted(vm.hostpci):
+            line_i, value = vm.hostpci[idx]
+            kind, opts = split_hostpci_value(value)
+            if kind.startswith("mapping:"):
+                if kind[len("mapping:"):] == want:
+                    have += 1
+                else:
+                    foreign.append(kind[len("mapping:"):])
+                continue
+            if not kind.startswith("host:"):
+                continue
+            slots = hostpci_addr_slots(kind[len("host:"):])
+            in_pool = [s for s in slots if s in pool]
+            if not in_pool:
+                continue  # manual, outside pool
+            if len(in_pool) != len(set(slots)):
+                # mixed pool/manual entry: counts as this VM's GPU, is kept as-is
+                have += 1
+                mixed_notes.append(
+                    f"VM {vmid}: hostpci{idx} mixes pool and non-pool addresses, left untouched"
+                )
+                continue
+            convert_targets.append((idx, line_i, ",".join(slots), opts))
+
+        if have == 0 and foreign and not convert_targets:
+            # VM tagged but only referencing foreign mappings - assigning ours
+            # would silently give it extra GPUs; leave management to the user.
+            return [
+                f"VM {vmid}: only non-proxmox-gpu-agent mapping refs ({','.join(foreign)}), "
+                "skipping (manage manually)"
+            ], False
+
+        work_pending = bool(convert_targets) or have < need
+
+        # enforce the GPU start guarantee: tagged VMs get our pre-start hook,
+        # unless the user runs their own hookscript. Injection is safe while
+        # running (the hook only runs at start time).
+        if hs_volid and vm.hookscript and vm.hookscript != hs_volid:
+            pass  # custom hookscript - leave untouched (documented)
+        elif hs_volid and not vm.hookscript:
+            insert_pos = max(li for li, _ in vm.hostpci.values()) + 1 if vm.hostpci else vm.main_end
+            if (
+                insert_pos >= len(vm.lines)
+                and vm.lines
+                and not vm.lines[-1].endswith("\n")
+            ):
+                vm.lines[-1] += "\n"
+            vm.lines.insert(insert_pos, f"hookscript: {hs_volid}\n")
+            vm.hookscript = hs_volid
+            notes.append(f"VM {vmid}: hookscript -> {hs_volid} (start enforcement)")
+
+        if vm_running(vmid):
+            if dup_removed or any("hookscript ->" in n for n in notes):
+                write_vm_config(path, vm.lines)
+                return notes, True
+            if work_pending:
+                parts = []
+                if convert_targets:
+                    parts.append(f"{len(convert_targets)} conversion(s)")
+                if have < need:
+                    parts.append(f"{need - have} addition(s)")
+                return [
+                    f"VM {vmid}: running - {', '.join(parts)} scheduled for next stop"
+                ], False
+            return [], False
+        notes.extend(mixed_notes)
+
+        for idx, line_i, slots, opts in convert_targets:
+            newval = ",".join([f"mapping={want}"] + opts)
+            old_text = vm.lines[line_i]
+            lead = old_text[: len(old_text) - len(old_text.lstrip())]
+            if not old_text.endswith("\n"):
+                old_text += "\n"
+            vm.lines[line_i] = f"{lead}hostpci{idx}: {newval}\n"
+            vm.hostpci[idx] = (line_i, newval)
+            have += 1
+            notes.append(f"VM {vmid}: hostpci{idx} ({slots}) -> mapping={want}")
+
+        if have < need:
+            while have < need:
+                next_idx = None
+                for idx in range(MAX_HOSTPCI):
+                    if idx not in vm.hostpci:
+                        next_idx = idx
+                        break
+                if next_idx is None:
+                    notes.append(
+                        f"VM {vmid}: no free hostpci index for {need - have} more GPU(s)"
+                    )
+                    break
+                opts = ["pcie=1"] if q35 else []
+                newval = ",".join([f"mapping={want}"] + opts)
+                if vm.hostpci:
+                    insert_pos = max(li for li, _ in vm.hostpci.values()) + 1
+                else:
+                    insert_pos = vm.main_end
+                if (
+                    insert_pos >= len(vm.lines)
+                    and vm.lines
+                    and not vm.lines[-1].endswith("\n")
+                ):
+                    vm.lines[-1] += "\n"
+                vm.lines.insert(insert_pos, f"hostpci{next_idx}: {newval}\n")
+                # remember the entry so the next insertion lands below it
+                vm.hostpci[next_idx] = (insert_pos, newval)
+                have += 1
+                notes.append(f"VM {vmid}: hostpci{next_idx} -> mapping={want} (added)")
+
+        changed = (
+            dup_removed > 0
+            or any(("-> mapping=" in n) or ("hookscript ->" in n) for n in notes)
+        )
+        if changed:
+            write_vm_config(path, vm.lines)
+        return notes, changed
+    finally:
+        release_lock(fd)
+
+
+class VMTagged:
+    __slots__ = ("vmid", "need", "running", "template", "hostpci", "pending")
+
+    def __init__(
+        self, vmid: int, need: int, running: bool, template: bool,
+        hostpci: dict, pending: bool = False,
+    ):
+        self.vmid = vmid
+        self.need = need
+        self.running = running
+        self.template = template
+        self.hostpci = hostpci
+        self.pending = pending
+
+
+def list_tagged_vms(cfg: Config) -> list[VMTagged]:
+    out: list[VMTagged] = []
+    try:
+        files = sorted(os.listdir(PVE_CONF_DIR))
+    except OSError:
+        return out
+    for fn in files:
+        m = RE_VMID_FILE.match(fn)
+        if not m:
+            continue
+        vmid = int(m.group(1))
+        try:
+            vm = parse_vm_config(os.path.join(PVE_CONF_DIR, fn), vmid)
+        except OSError:
+            continue
+        need = vm_needs_gpu(vm, cfg)
+        if need == 0:
+            continue
+        hp = {idx: value for idx, (_li, value) in vm.hostpci.items()}
+        out.append(
+            VMTagged(vmid, need, vm_running(vmid), vm.is_template(), hp, vm.pending)
+        )
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Orchestration
+# --------------------------------------------------------------------------- #
+
+
+def sync_once(cfg: Config) -> dict:
+    units = scan_pool_units(cfg)
+    pool = {u.slot: u for u in units}
+    map_status = sync_mapping(cfg, units)
+    hs_volid = hookscript_volid(cfg)
+    notes: list[str] = []
+    changed_vms: set[int] = set()
+    try:
+        files = sorted(os.listdir(PVE_CONF_DIR))
+    except OSError as exc:
+        notes.append(f"cannot list {PVE_CONF_DIR}: {exc}")
+        files = []
+    for fn in files:
+        m = RE_VMID_FILE.match(fn)
+        if not m:
+            continue
+        vmid = int(m.group(1))
+        try:
+            vm_notes, changed = patch_vm_config(
+                os.path.join(PVE_CONF_DIR, fn), vmid, cfg, pool, hs_volid
+            )
+            if changed:
+                changed_vms.add(vmid)
+        except (OSError, ValueError) as exc:
+            notes.append(f"VM {vmid}: error: {exc}")
+            continue
+        notes.extend(vm_notes)
+    return {
+        "units": units,
+        "map_status": map_status,
+        "notes": notes,
+        "changed_vms": sorted(changed_vms),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Daemon
+# --------------------------------------------------------------------------- #
+
+
+def _conf_snapshot(path: str) -> tuple:
+    """Content fingerprint of all VM config files (dir mtimes are useless on pmxcfs)."""
+    try:
+        entries = sorted(os.listdir(path))
+    except OSError:
+        return ()
+    snap = []
+    for fn in entries:
+        if not RE_VMID_FILE.match(fn):
+            continue
+        full = os.path.join(path, fn)
+        try:
+            st = os.stat(full)
+            with open(full, "rb") as fh:
+                digest = hashlib.sha1(fh.read(65536)).hexdigest()
+        except OSError:
+            continue
+        snap.append((fn, st.st_size, digest))
+    return tuple(snap)
+
+
+def _run_snapshot(path: str) -> tuple:
+    """Fingerprint of the runtime dir (pid files appear/disappear per start/stop)."""
+    try:
+        return tuple(sorted(os.listdir(path)))
+    except OSError:
+        return ()
+
+
+def daemon(cfg: Config) -> None:
+    stop = {"now": False}
+
+    def _term(_sig, _frm):
+        stop["now"] = True
+
+    signal.signal(signal.SIGTERM, _term)
+    signal.signal(signal.SIGINT, _term)
+    log.info(
+        "daemon starting (tag=%s, mapping=%s, interval=%ds)",
+        cfg.tag, cfg.mapping_id, cfg.sync_interval,
+    )
+    cfg_mtime = cfg.mtime
+    last_conf_snap = _conf_snapshot(PVE_CONF_DIR)
+    last_run_snap = _run_snapshot(PVE_RUN_DIR)
+    last_full_sync = 0.0
+    while not stop["now"]:
+        now = time.monotonic()
+        do_sync = False
+        reason = ""
+        if last_full_sync == 0:
+            do_sync, reason, last_full_sync = True, "startup", now
+        cfg_m = cfg.mtime
+        if cfg_m != cfg_mtime:
+            try:
+                cfg = load_config(cfg.path)
+                cfg_mtime = cfg.mtime
+                log.info("config reloaded")
+                do_sync, reason, last_full_sync = True, "config changed", now
+            except SystemExit as exc:
+                log.error("config reload failed: %s", exc)
+        if now - last_full_sync >= 2:
+            conf_snap = _conf_snapshot(PVE_CONF_DIR)
+            if conf_snap != last_conf_snap:
+                last_conf_snap = conf_snap
+                do_sync, reason, last_full_sync = True, "VM configs changed", now
+            run_snap = _run_snapshot(PVE_RUN_DIR)
+            if run_snap != last_run_snap:
+                last_run_snap = run_snap
+                do_sync, reason, last_full_sync = True, "VM runtime state changed", now
+        if now - last_full_sync >= cfg.sync_interval:
+            do_sync, reason = True, "periodic"
+            last_full_sync = now
+        if do_sync:
+            try:
+                report = sync_once(cfg)
+                log.info("sync (%s): %s", reason, report["map_status"])
+                for n in report["notes"]:
+                    log.info("  %s", n)
+                if report["changed_vms"]:
+                    # absorb our own config writes, so they don't retrigger a sync
+                    last_conf_snap = _conf_snapshot(PVE_CONF_DIR)
+            except Exception as exc:  # keep daemon alive on transient errors
+                log.error("sync failed: %s", exc)
+        time.sleep(1)
+    log.info("daemon stopped")
+
+
+# --------------------------------------------------------------------------- #
+# Status
+# --------------------------------------------------------------------------- #
+
+
+def status(cfg: Config) -> None:
+    units = scan_pool_units(cfg)
+    res = read_reservations()
+    try:
+        mappings, _ = get_mappings()
+    except RuntimeError as exc:
+        mappings = {}
+        print(f"note: cannot read mappings: {exc}")
+    our_maps = mappings.get(cfg.mapping_id, [])
+    our_entries = [r for r in our_maps if entry_node(r) == nodename()]
+    pool_slots = {u.slot for u in units}
+
+    print(f"node:        {nodename()}")
+    print(f"pool filter: {', '.join(sorted(cfg.pci_ids))}")
+    print(
+        f"mapping:     {cfg.mapping_id} "
+        f"({len(our_entries)} unit(s) on this node, "
+        f"{len(our_maps) - len(our_entries)} on other nodes)"
+    )
+    print()
+    print("pool:")
+    if not units:
+        print("  (no matching GPUs found - check pci_ids in the config)")
+    for u in units:
+        ids = ", ".join(f.vendor_device for f in u.funcs)
+        holder = ""
+        for f in u.funcs:
+            if f.addr in res:
+                vmid, kind, val = res[f.addr]
+                holder = f"  <- reserved by VM {vmid} ({kind}:{val})"
+                break
+        print(
+            f"  {u.slot}  ids={ids:<28} grp={u.primary.group:<4} "
+            f"drv={u.funcs[0].driver:<10}{holder}"
+        )
+    print()
+    if res:
+        print("reservations:")
+        for addr, (vid, kind, val) in sorted(res.items()):
+            print(f"  {addr:<16} vmid={vid:<7} {kind}:{val}")
+    else:
+        print("reservations: (none - free GPUs are picked automatically on start)")
+    print()
+    print(f"tagged VMs (tag={cfg.tag}):")
+    tagged = list_tagged_vms(cfg)
+    if not tagged:
+        print("  (none - tag a VM with e.g. 'qm set <vmid> --tags %s')" % cfg.tag)
+    for t in tagged:
+        state = ("running" if t.running else "stopped") + (
+            " [pending]" if t.pending else ""
+        )
+        entries = ", ".join(f"hostpci{i}={v}" for i, v in sorted(t.hostpci.items())) or "(none yet)"
+        print(f"  {t.vmid:<8} {state:<16} need={t.need}  {entries}")
+    try:
+        files = sorted(os.listdir(PVE_CONF_DIR))
+    except OSError:
+        files = []
+    leftovers = []
+    for fn in files:
+        m = RE_VMID_FILE.match(fn)
+        if not m:
+            continue
+        vmid = int(m.group(1))
+        try:
+            vm = parse_vm_config(os.path.join(PVE_CONF_DIR, fn), vmid)
+        except OSError:
+            continue
+        if vm_needs_gpu(vm, cfg):
+            continue
+        for idx, (_li, value) in sorted(vm.hostpci.items()):
+            kind, _opts = split_hostpci_value(value)
+            if kind.startswith("host:"):
+                if any(s in pool_slots for s in hostpci_addr_slots(kind[len("host:"):])):
+                    leftovers.append((vmid, idx, value))
+    if leftovers:
+        print()
+        print("untagged VMs statically using a pool GPU (untouched; tag them to manage):")
+        for vmid, idx, value in leftovers:
+            print(f"  {vmid}: hostpci{idx} = {value}")
+    try:
+        files = sorted(os.listdir(PVE_CONF_DIR))
+    except OSError:
+        files = []
+    refs = []
+    for fn in files:
+        m = RE_VMID_FILE.match(fn)
+        if not m:
+            continue
+        vmid = int(m.group(1))
+        try:
+            vm = parse_vm_config(os.path.join(PVE_CONF_DIR, fn), vmid)
+        except OSError:
+            continue
+        if vm_needs_gpu(vm, cfg):
+            continue
+        for idx, (_li, value) in sorted(vm.hostpci.items()):
+            kind, _opts = split_hostpci_value(value)
+            if kind.startswith("mapping:") and kind[len("mapping:"):] == cfg.mapping_id:
+                refs.append((vmid, idx, value))
+    if refs:
+        print()
+        print("untagged VMs still referencing the pool mapping (released automatically):")
+        for vmid, idx, value in refs:
+            print(f"  {vmid}: hostpci{idx} = {value}   <- removed on the VM's next stop")
+
+
+# --------------------------------------------------------------------------- #
+# setup-vfio (convenience)
+# --------------------------------------------------------------------------- #
+
+
+def setup_vfio(cfg: Config, write: bool) -> None:
+    units = scan_pool_units(cfg)
+    all_ids = sorted({f.vendor_device for u in units for f in u.funcs})
+    if not all_ids:
+        print("no pool GPUs found; nothing to do")
+        return
+    lines = [
+        f"options vfio-pci ids={','.join(all_ids)} disable_vga=1",
+        "softdep nvidia pre: vfio-pci",
+        "softdep nouveau pre: vfio-pci",
+        "softdep amdgpu pre: vfio-pci",
+        "softdep drm pre: vfio-pci",
+    ]
+    text = "\n".join(lines) + "\n"
+    path = "/etc/modprobe.d/proxmox-gpu-agent-vfio.conf"
+    if write:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print(f"wrote {path}:")
+    else:
+        print(f"suggested content for {path} (pass --write to write it):")
+    print(text)
+    print("then run:  update-initramfs -u -k all   and reboot to bind the GPUs to vfio-pci.")
+
+
+# --------------------------------------------------------------------------- #
+# install / uninstall
+# --------------------------------------------------------------------------- #
+
+
+def _prefill_pci_ids() -> str:
+    """IDs of discrete VGA-class functions currently bound to vfio-pci."""
+    ids: list[str] = []
+    for fn in scan_all_functions():
+        if not fn.addr.endswith(".0"):
+            continue
+        base = os.path.join(PCI_DEV_DIR, fn.addr)
+        cls = _read_file(os.path.join(base, "class")).lower()
+        if not (cls.startswith("0x0300") or cls.startswith("0x0302")):
+            continue
+        if fn.driver != "vfio-pci":
+            continue
+        if fn.vendor_device not in ids:
+            ids.append(fn.vendor_device)
+    return ",".join(sorted(set(ids)))
+
+
+def check_root(where: str) -> None:
+    if os.geteuid() != 0:
+        raise SystemExit(f"{where} must run as root on the Proxmox host")
+
+
+def install(cfg_path: str) -> None:
+    check_root("install")
+    if not os.path.exists(PVE_CONF_DIR):
+        raise SystemExit("this does not look like a Proxmox VE host (/etc/pve/qemu-server missing)")
+    check_pve_version()
+
+    was_active = (
+        subprocess.run(
+            ["systemctl", "is-active", "--quiet", "proxmox-gpu-agent.service"],
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+    os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+    if not os.path.exists(cfg_path):
+        prefill = _prefill_pci_ids() or "0000:0000  # <- EDIT ME: your GPU vendor:device IDs"
+        text = DEFAULT_CONFIG.format(
+            pci_ids=prefill, tag=DEFAULT_TAG, mapping_id=DEFAULT_MAPPING, interval=30
+        )
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print(f"created {cfg_path}")
+    else:
+        print(f"keeping existing {cfg_path}")
+
+    if SELF_PATH != INSTALLED_BIN:
+        os.makedirs(os.path.dirname(INSTALLED_BIN), exist_ok=True)
+        if os.path.realpath(INSTALLED_BIN) != SELF_PATH:
+            tmp = INSTALLED_BIN + ".tmp"
+            shutil.copy2(SELF_PATH, tmp)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, INSTALLED_BIN)
+        print(f"installed {INSTALLED_BIN}")
+
+    unit = SYSTEMD_UNIT.format(
+        config_arg=(" --config " + json.dumps(cfg_path) if cfg_path != CONFIG_PATH else "")
+    )
+    with open(SYSUNIT_PATH, "w", encoding="utf-8") as fh:
+        fh.write(unit)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    subprocess.run(["systemctl", "enable", "--now", "proxmox-gpu-agent.service"], check=False)
+    if was_active and os.path.realpath(INSTALLED_BIN) != SELF_PATH:
+        subprocess.run(["systemctl", "restart", "proxmox-gpu-agent.service"], check=False)
+        print("restarted running proxmox-gpu-agent.service with the updated binary")
+    print("systemd service proxmox-gpu-agent enabled and started")
+    try:
+        tag = load_config(cfg_path).tag
+    except SystemExit:
+        tag = DEFAULT_TAG
+    print()
+    print("next steps:")
+    print(f"  1. review {cfg_path} (pci_ids / tag / mapping_id)")
+    print("  2. systemctl restart proxmox-gpu-agent")
+    print("  3. proxmox-gpu-agent status            # see the pool")
+    print(f"  4. tag VMs that need a GPU:     qm set <vmid> --tags {tag}")
+    print("     (gpu2 = two GPUs, gpu3 = three, ...)")
+
+
+def strip_own_hookscripts() -> list[int]:
+    """Remove proxmox-gpu-agent's injected hookscript references from all VM configs.
+
+    Runs under each VM's config lock; touches only entries pointing at our
+    own snippet file; user hookscripts are preserved. Returns affected VMIDs.
+    """
+    touched: list[int] = []
+    try:
+        files = sorted(os.listdir(PVE_CONF_DIR))
+    except OSError:
+        return touched
+    for fn in files:
+        m = RE_VMID_FILE.match(fn)
+        if not m:
+            continue
+        vmid = int(m.group(1))
+        full = os.path.join(PVE_CONF_DIR, fn)
+        fd = acquire_lock(make_lock_path(vmid))
+        if fd is None:
+            print(f"  VM {vmid}: config busy, hookscript entry NOT removed")
+            continue
+        try:
+            vm = parse_vm_config(full, vmid)
+            vm.lines, removed = drop_own_hookscript_lines(vm.lines)
+            if removed:
+                touched.append(vmid)
+                write_vm_config(full, vm.lines)
+        except OSError as exc:
+            print(f"  VM {vmid}: error removing hookscript: {exc}")
+        finally:
+            release_lock(fd)
+    return touched
+
+
+def remove_snippet_file(cfg_path: str = CONFIG_PATH) -> None:
+    """Best-effort removal of our snippet from the configured storage."""
+    try:
+        cfg = load_config(cfg_path)
+    except SystemExit:
+        return
+    volid = f"{cfg.hookscript_storage}:snippets/{HOOK_SNIPPET_NAME}"
+    if (cfg.hookscript_storage or "").strip().lower() in ("", "none"):
+        return
+    try:
+        path = pvesm("path", volid).strip()
+        if path:
+            os.remove(path)
+            print(f"removed {path}")
+    except (OSError, RuntimeError) as exc:
+        print(f"note: could not remove snippet {volid}: {exc}")
+
+
+def uninstall(cfg_path: str = CONFIG_PATH) -> None:
+    check_root("uninstall")
+    subprocess.run(["systemctl", "stop", "proxmox-gpu-agent.service"], check=False)
+    subprocess.run(["systemctl", "disable", "proxmox-gpu-agent.service"], check=False)
+    for path in (SYSUNIT_PATH, INSTALLED_BIN):
+        try:
+            os.remove(path)
+            print(f"removed {path}")
+        except OSError:
+            pass
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    touched = strip_own_hookscripts()
+    if touched:
+        print(f"removed proxmox-gpu-agent hookscript entries from VMs: {', '.join(str(v) for v in touched)}")
+    remove_snippet_file(cfg_path)
+    print(f"kept: {cfg_path} and the PCI mapping in /etc/pve/mapping/pci.cfg")
+    print("(VMs still referencing the mapping keep working; delete it via the GUI if unwanted)")
+
+
+# --------------------------------------------------------------------------- #
+# main
+# --------------------------------------------------------------------------- #
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="proxmox-gpu-agent",
+        description="Keep a Proxmox GPU pool assigned to tagged VMs (see header docstring).",
+    )
+    parser.add_argument("--config", default=CONFIG_PATH, help="config file path")
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("install", help="install binary, systemd unit, config; enable service")
+    sub.add_parser("uninstall", help="remove service and binary (keeps config)")
+    sub.add_parser("daemon", help="run the keepalive daemon (used by systemd)")
+    sub.add_parser("sync", help="run one resync now (pool mapping + tagged VMs)")
+    sub.add_parser("status", help="print pool, mapping, reservations and tagged VMs")
+    p_vf = sub.add_parser(
+        "setup-vfio",
+        help="print (or --write) a modprobe config binding pool GPUs to vfio-pci",
+    )
+    p_vf.add_argument("--write", action="store_true")
+    sub.add_parser("version", help="print version")
+    p_ck = sub.add_parser(
+        "check-start", help="internal: pre-start GPU-assignment gate (used by the hook snippet)"
+    )
+    p_ck.add_argument("vmid")
+    p_ck.add_argument("phase", nargs="?", default="pre-start")
+    logging.basicConfig(
+        stream=sys.stderr, level=logging.INFO, format="proxmox-gpu-agent: %(levelname)s %(message)s"
+    )
+    args = parser.parse_args(argv)
+
+    if args.cmd == "version":
+        print(VERSION)
+        return 0
+    if args.cmd == "install":
+        install(args.config)
+        return 0
+    if args.cmd == "uninstall":
+        uninstall(args.config)
+        return 0
+    if not args.cmd:
+        parser.print_help()
+        return 0
+
+    cfg = load_config(args.config)
+    try:
+        if args.cmd == "daemon":
+            check_root("daemon")
+            daemon(cfg)
+        elif args.cmd == "sync":
+            check_root("sync")
+            report = sync_once(cfg)
+            print(report["map_status"])
+            for n in report["notes"]:
+                print(" ", n)
+            for vmid in report["changed_vms"]:
+                print(f"changed VM: {vmid}")
+        elif args.cmd == "status":
+            status(cfg)
+        elif args.cmd == "check-start":
+            if args.phase != "pre-start":
+                return 0
+            try:
+                vmid = int(args.vmid)
+            except ValueError:
+                log.error("bad vmid: %s", args.vmid)
+                return 1
+            ok, msg = evaluate_start(vmid, cfg)
+            if ok:
+                return 0
+            print(msg, file=sys.stderr)
+            return 1
+        elif args.cmd == "setup-vfio":
+            setup_vfio(cfg, args.write)
+    except RuntimeError as exc:
+        log.error("%s", exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

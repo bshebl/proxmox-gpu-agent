@@ -1,0 +1,26 @@
+# proxmox-gpu-agent configuration example — /etc/proxmox-gpu-agent/proxmox-gpu-agent.conf
+#
+# Vendor:device IDs of the GPUs to manage, comma separated (the IDs of the
+# VGA function, e.g. from `lspci -nn`). For every match, the whole PCI
+# device (VGA plus the audio/other functions on the same slot) is pooled.
+pci_ids = 10de:2d04,10de:1287
+
+# Tag that marks a VM as needing GPU(s). 'gpu' = one GPU, 'gpu2' = two, ...
+tag = gpu
+
+# Name of the PCI resource mapping maintained in /etc/pve/mapping/pci.cfg
+mapping_id = gpu-pool
+
+# Seconds between resyncs. The daemon also resyncs within ~2s whenever VM
+# configs or VM runtime state change, so this is a fallback interval.
+sync_interval = 30
+
+# Optional case-insensitive substring in a VM's description that also marks
+# it as needing a GPU (leave empty to disable).
+description_marker =
+
+# Storage that holds the proxmox-gpu-agent hook snippet (enforces that tagged VMs
+# cannot boot without their GPU: a start racing the ~2s assignment window
+# fails loudly instead). Must have 'snippets' content. Set to 'none' to
+# disable the pre-start enforcement hook.
+hookscript_storage = local
